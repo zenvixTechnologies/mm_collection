@@ -31,7 +31,7 @@ const UserSchema = new Schema(
     lockedUntil: { type: Date, default: null },
     lastLoginAt: { type: Date, default: null },
     passwordChangedAt: { type: Date, default: null },
-    /** Only a SHA-256 hash of the reset token is stored. */
+    /** Only a keyed (HMAC-SHA256) hash of the reset token is stored. */
     passwordReset: {
       type: new Schema({ tokenHash: String, expiresAt: Date, requestedAt: Date }, { _id: false }),
       default: null,
