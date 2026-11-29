@@ -22,6 +22,14 @@ import { connectToDatabase, disconnectFromDatabase } from "@/server/db/connect";
 import { Session, User } from "@/server/models";
 import { resetRateLimits } from "@/server/security/rate-limit";
 
+/** `after()` needs a real Next.js request, so collect the background work and let tests await it. */
+const deferred = vi.hoisted(() => [] as Promise<unknown>[]);
+vi.mock("next/server", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("next/server")>()),
+  after: (task: () => unknown) => void deferred.push(Promise.resolve(task())),
+}));
+const settle = () => Promise.all(deferred.splice(0));
+
 const ORIGIN = "http://localhost:3000";
 const PW = "Kerala2026";
 const ctx = <P extends Record<string, string>>(params: P = {} as P) => ({ params: Promise.resolve(params) });
@@ -52,6 +60,15 @@ async function signIn(identifier = customer.email, password = PW, remember = tru
   return { res, jar: cookiesOf(res), body: await json(res) };
 }
 const meStatus = async (jar: Jar) => (await me(req("/api/v1/auth/me", { method: "GET", jar }), ctx())).status;
+
+/** POSTs forgot-password, then waits for the work done after the response. */
+async function requestReset(email: string, init: { ip?: string } = {}) {
+  const res = await forgot(req("/api/v1/auth/forgot-password", { body: { email }, ...init }), ctx());
+  await settle();
+  return res;
+}
+const doReset = (token: string, password: string, ip?: string) => reset(req("/api/v1/auth/reset-password", { body: { token, password }, ip }), ctx());
+const tokenIn = (text: string) => /token=([A-Za-z0-9_-]+)/.exec(text)![1];
 
 /** Captures emails sent to Resend. */
 function captureEmails() {
@@ -89,7 +106,10 @@ beforeEach(async () => {
   captureEmails();
 });
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(async () => {
+  await settle();
+  vi.restoreAllMocks();
+});
 
 afterAll(async () => {
   await disconnectFromDatabase();
@@ -252,10 +272,11 @@ describe("profile", () => {
   });
 });
 
-describe("forgot / reset password", () => {
+// Several bcrypt (cost 12) hashes per test: allow for a busy machine running the whole suite.
+describe("forgot / reset password", { timeout: 30_000 }, () => {
   it("answers identically for unknown emails and sends nothing", async () => {
     const sent = captureEmails();
-    const res = await forgot(req("/api/v1/auth/forgot-password", { body: { email: "nobody@example.in" } }), ctx());
+    const res = await requestReset("nobody@example.in");
     expect(res.status).toBe(200);
     expect(sent).toHaveLength(0);
   });
@@ -263,7 +284,7 @@ describe("forgot / reset password", () => {
   it("emails a single-use, hashed, expiring link that resets the password and signs out everywhere", async () => {
     const a = await signUp();
     const sent = captureEmails();
-    const res = await forgot(req("/api/v1/auth/forgot-password", { body: { email: "ASHA@example.in" } }), ctx());
+    const res = await requestReset("ASHA@example.in");
     expect(res.status).toBe(200);
     expect(sent).toHaveLength(1);
     expect(sent[0].to).toEqual(["asha@example.in"]);
@@ -285,8 +306,8 @@ describe("forgot / reset password", () => {
   it("rejects expired tokens and sends at most one email per minute per account", async () => {
     await signUp();
     const sent = captureEmails();
-    await forgot(req("/api/v1/auth/forgot-password", { body: { email: customer.email } }), ctx());
-    await forgot(req("/api/v1/auth/forgot-password", { body: { email: customer.email } }), ctx());
+    await requestReset(customer.email);
+    await requestReset(customer.email);
     expect(sent).toHaveLength(1);
     const token = /token=([A-Za-z0-9_-]+)/.exec(sent[0].text)![1];
     await User.updateOne({}, { "passwordReset.expiresAt": new Date(Date.now() - 1000) });
@@ -298,10 +319,201 @@ describe("forgot / reset password", () => {
     resetEnvCache();
     vi.spyOn(console, "warn").mockImplementation(() => {});
     await signUp();
-    const res = await forgot(req("/api/v1/auth/forgot-password", { body: { email: customer.email } }), ctx());
+    const res = await requestReset(customer.email);
     expect(res.status).toBe(200);
     vi.stubEnv("RESEND_API_KEY", "re_test_key");
     resetEnvCache();
+  });
+
+  it("gives registered and unregistered emails the same response", async () => {
+    await signUp();
+    const known = await requestReset(customer.email);
+    const unknown = await requestReset("nobody@example.in");
+    expect(known.status).toBe(unknown.status);
+    expect(await known.text()).toBe(await unknown.text());
+    expect((await json(await requestReset("other@example.in"))).message).toBe(
+      "If an account exists with this email address, you will receive a password reset link shortly.",
+    );
+  });
+
+  it("answers without waiting for the email, so timing reveals nothing", async () => {
+    await signUp();
+    let deliver!: () => void;
+    const gate = new Promise<void>((r) => (deliver = r));
+    let delivered = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      await gate;
+      delivered = true;
+      return Response.json({ id: "email_slow" });
+    });
+    const res = await forgot(req("/api/v1/auth/forgot-password", { body: { email: customer.email } }), ctx());
+    expect(res.status).toBe(200);
+    expect(delivered).toBe(false);
+    deliver();
+    await settle();
+    expect(delivered).toBe(true);
+  });
+
+  it("rejects an invalid email format and cross-site requests", async () => {
+    const sent = captureEmails();
+    for (const email of ["", "not-an-email", "a@b"]) expect((await requestReset(email)).status, email).toBe(400);
+    const cross = await forgot(req("/api/v1/auth/forgot-password", { body: { email: customer.email }, origin: "https://evil.example" }), ctx());
+    expect(cross.status).toBe(403);
+    expect(sent).toHaveLength(0);
+  });
+
+  it("sends the expected subject and wording", async () => {
+    await signUp();
+    const sent = captureEmails();
+    await requestReset(customer.email);
+    expect(sent[0].subject).toBe("Reset Your M&M Collections Password");
+    expect(sent[0].text).toMatch(/Hi Asha,[\s\S]*30 minutes[\s\S]*didn't request a password reset/);
+    expect((sent[0] as unknown as { html: string }).html).toContain(">Reset Password</a>");
+  });
+
+  it("sends one email when duplicate requests arrive together", async () => {
+    await signUp();
+    const sent = captureEmails();
+    const responses = await Promise.all([1, 2, 3].map(() => forgot(req("/api/v1/auth/forgot-password", { body: { email: customer.email } }), ctx())));
+    await settle();
+    expect(responses.map((r) => r.status)).toEqual([200, 200, 200]);
+    expect(sent).toHaveLength(1);
+  });
+
+  it("sends nothing to a suspended account", async () => {
+    await signUp();
+    await User.updateOne({}, { status: "blocked" });
+    const sent = captureEmails();
+    expect((await requestReset(customer.email)).status).toBe(200);
+    expect(sent).toHaveLength(0);
+  });
+
+  it("when Resend fails, answers normally, logs no token and allows an immediate retry", async () => {
+    await signUp();
+    const bodies: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      bodies.push(String(init?.body));
+      return Response.json({ message: "upstream error" }, { status: 500 });
+    });
+    const logs = (["log", "info", "warn", "error"] as const).map((m) => vi.spyOn(console, m).mockImplementation(() => {}));
+    expect((await requestReset(customer.email)).status).toBe(200);
+    expect((await requestReset(customer.email)).status).toBe(200);
+    expect(bodies).toHaveLength(2);
+    const output = JSON.stringify(logs.flatMap((l) => l.mock.calls));
+    expect(output).toContain("email.send_failed");
+    for (const body of bodies) expect(output).not.toContain(tokenIn((JSON.parse(body) as { text: string }).text));
+  });
+
+  it("never prints the reset link, even in development without email configured", async () => {
+    await signUp();
+    vi.stubEnv("NODE_ENV", "development");
+    vi.stubEnv("RESEND_API_KEY", "");
+    resetEnvCache();
+    const logs = (["log", "info", "warn", "error", "debug"] as const).map((m) => vi.spyOn(console, m).mockImplementation(() => {}));
+    try {
+      expect((await requestReset(customer.email)).status).toBe(200);
+      expect(JSON.stringify(logs.flatMap((l) => l.mock.calls))).not.toMatch(/token=|reset-password\?/);
+    } finally {
+      vi.stubEnv("NODE_ENV", "test");
+      vi.stubEnv("RESEND_API_KEY", "re_test_key");
+      resetEnvCache();
+    }
+  });
+
+  it("in production, never builds the link from the request when NEXT_PUBLIC_APP_URL is missing", async () => {
+    await signUp();
+    const sent = captureEmails();
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("NEXT_PUBLIC_APP_URL", "");
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect((await requestReset(customer.email)).status).toBe(200);
+      expect(sent).toHaveLength(0);
+    } finally {
+      vi.stubEnv("NODE_ENV", "test");
+      vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://shop.example.in");
+    }
+  });
+
+  it("rejects unknown and malformed tokens and weak passwords without changing anything", async () => {
+    await signUp();
+    const sent = captureEmails();
+    await requestReset(customer.email);
+    const token = tokenIn(sent[0].text);
+    const unknown = await doReset("A".repeat(43), "NewPass2026");
+    expect(unknown.status).toBe(400);
+    expect((await json(unknown)).message).toMatch(/invalid, has expired or has already been used/);
+    expect((await doReset("not a valid reset token!", "NewPass2026")).status).toBe(400);
+    for (const weak of ["short1", "lettersonly", "1234567890", "a1".repeat(37)]) expect((await doReset(token, weak)).status, weak).toBe(400);
+    expect((await signIn()).res.status).toBe(200);
+    expect((await doReset(token, "NewPass2026")).status).toBe(200); // a refused password doesn't use up the link
+  });
+
+  it("a newer link replaces the older one", async () => {
+    await signUp();
+    const sent = captureEmails();
+    await requestReset(customer.email);
+    await User.updateOne({}, { "passwordReset.requestedAt": new Date(Date.now() - 61_000) }); // past the cooldown
+    await requestReset(customer.email);
+    expect(sent).toHaveLength(2);
+    expect((await doReset(tokenIn(sent[0].text), "NewPass2026")).status).toBe(400);
+    expect((await doReset(tokenIn(sent[1].text), "NewPass2026")).status).toBe(200);
+  });
+
+  it("works only once when the same link is submitted twice together", async () => {
+    await signUp();
+    const sent = captureEmails();
+    await requestReset(customer.email);
+    const token = tokenIn(sent[0].text);
+    const responses = await Promise.all([doReset(token, "NewPass2026"), doReset(token, "Other2026pass")]);
+    expect(responses.map((r) => r.status).sort()).toEqual([200, 400]);
+  });
+
+  it("ends existing refresh sessions, clears a lockout and confirms by email", async () => {
+    const { jar } = await signUp();
+    for (let i = 0; i < 5; i++) await signIn(customer.email, "Wrong-pass-1");
+    const sent = captureEmails();
+    await requestReset(customer.email);
+    expect((await doReset(tokenIn(sent[0].text), "NewPass2026")).status).toBe(200);
+    expect((await refresh(req("/api/v1/auth/refresh", { jar }), ctx())).status).toBe(401);
+    expect(await Session.countDocuments({ revokedAt: null })).toBe(0);
+    expect(sent.at(-1)!.subject).toMatch(/password was changed/);
+    expect((await signIn(customer.email, "NewPass2026")).res.status).toBe(200);
+  });
+
+  it("cancels a pending link when the password or email is changed from the account", async () => {
+    const { jar } = await signUp();
+    const sent = captureEmails();
+    await requestReset(customer.email);
+    await changePassword(req("/api/v1/auth/change-password", { jar, body: { currentPassword: PW, newPassword: "Kochi2027x" } }), ctx());
+    expect((await doReset(tokenIn(sent[0].text), "NewPass2026")).status).toBe(400);
+
+    sent.length = 0;
+    await requestReset(customer.email);
+    const link = tokenIn(sent[0].text);
+    const patched = await patchMe(req("/api/v1/auth/me", { method: "PATCH", jar, body: { email: "new@example.in", currentPassword: "Kochi2027x" } }), ctx());
+    expect(patched.status).toBe(200);
+    expect((await doReset(link, "NewPass2026")).status).toBe(400);
+  });
+
+  it("rate-limits requests per IP and per email, registered or not", async () => {
+    await signUp();
+    for (const email of [customer.email, "nobody@example.in"]) {
+      const statuses: number[] = [];
+      for (let i = 0; i < 4; i++) statuses.push((await requestReset(email)).status);
+      expect(statuses, email).toEqual([200, 200, 200, 429]);
+    }
+    let last!: Response;
+    for (let i = 0; i < 6; i++) last = await requestReset(`ip${i}@example.in`, { ip: "203.0.113.20" });
+    expect(last.status).toBe(429);
+    expect(Number(last.headers.get("Retry-After"))).toBeGreaterThan(0);
+  });
+
+  it("rate-limits reset attempts from one IP", async () => {
+    let last!: Response;
+    for (let i = 0; i < 11; i++) last = await doReset("B".repeat(43), "NewPass2026", "203.0.113.21");
+    expect(last.status).toBe(429);
   });
 });
 

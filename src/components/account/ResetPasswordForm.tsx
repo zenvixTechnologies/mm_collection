@@ -3,28 +3,40 @@
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { CheckCircle2, Loader2 } from "lucide-react";
-import { useState } from "react";
-import { errorMessage } from "@/lib/api-client";
+import { useEffect, useRef, useState } from "react";
+import { ApiError, errorMessage } from "@/lib/api-client";
 import { customerApi } from "@/lib/customer-api";
+import { useAuthStore } from "@/store/auth-store";
 import { PasswordField } from "./AuthForms";
 
 /** Opened from the reset email: /reset-password?token=… */
 export function ResetPasswordForm() {
   const params = useSearchParams();
-  const token = params.get("token") ?? "";
+  // Read once, then removed from the address bar so it isn't left in history or copied links.
+  const [token] = useState(() => params.get("token") ?? "");
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
   const [errors, setErrors] = useState<{ password?: string; confirm?: string; form?: string }>({});
   const [loading, setLoading] = useState(false);
   const [done, setDone] = useState(false);
+  /** The server's reason for refusing the link: invalid, expired or already used. */
+  const [rejected, setRejected] = useState("");
+  const submitting = useRef(false);
 
-  if (!/^[A-Za-z0-9_-]{20,200}$/.test(token)) {
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).has("token")) window.history.replaceState(null, "", window.location.pathname);
+  }, []);
+
+  if (rejected || !/^[A-Za-z0-9_-]{20,200}$/.test(token)) {
     return (
       <div className="space-y-5 text-center">
         <p className="rounded-xl bg-danger-soft px-4 py-3 text-sm text-danger" role="alert">
-          This reset link is incomplete or invalid. Please use the link from your email, or request a new one.
+          {rejected || "This reset link is incomplete or invalid. Please use the link from your email, or request a new one."}
         </p>
-        <Link href="/login" className="btn-primary w-full">
+        <Link href="/forgot-password" className="btn-primary min-h-12 w-full">
+          Request a new link
+        </Link>
+        <Link href="/login" className="inline-block text-sm font-semibold text-ink underline underline-offset-2">
           Back to log in
         </Link>
       </div>
@@ -45,19 +57,26 @@ export function ResetPasswordForm() {
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting.current) return;
     const errs: typeof errors = {};
     if (password.length < 8) errs.password = "Password must be at least 8 characters.";
+    else if (new TextEncoder().encode(password).length > 72) errs.password = "Use at most 72 characters.";
     else if (!/\d/.test(password) || !/[a-zA-Z]/.test(password)) errs.password = "Use at least one letter and one number.";
     if (confirm !== password) errs.confirm = "Passwords don't match.";
     setErrors(errs);
     if (Object.keys(errs).length) return;
+    submitting.current = true;
     setLoading(true);
     try {
       await customerApi("/auth/reset-password", { method: "POST", body: { token, password } });
       setDone(true);
+      // Every session was just revoked: update the header if this browser had one.
+      void useAuthStore.getState().load();
     } catch (err) {
-      setErrors({ form: errorMessage(err) });
+      if (err instanceof ApiError && err.code === "BAD_REQUEST") setRejected(err.message);
+      else setErrors({ form: errorMessage(err) });
     } finally {
+      submitting.current = false;
       setLoading(false);
     }
   };

@@ -24,12 +24,12 @@ const button = (href: string, label: string) =>
 export function passwordResetEmail(name: string, url: string, minutes: number) {
   const first = name.split(" ")[0] || "there";
   return {
-    subject: `Reset your ${BRAND} password`,
+    subject: "Reset Your M&M Collections Password",
     html: layout(
       "Reset your password",
-      `<p>Hi ${escape(first)},</p><p>We received a request to reset your password. This link works once and expires in ${minutes} minutes.</p>${button(url, "Choose a new password")}<p style="font-size:13px;color:#6b6b6b">If you didn't ask for this, you can ignore this email — your password won't change.</p>`,
+      `<p>Hi ${escape(first)},</p><p>We received a request to reset your password. This link works once and expires in ${minutes} minutes.</p>${button(url, "Reset Password")}<p style="font-size:13px;color:#6b6b6b">If you didn't request a password reset, you can ignore this email — your password won't change.</p>`,
     ),
-    text: `Hi ${first},\n\nReset your ${BRAND} password using this link (valid once, for ${minutes} minutes):\n${url}\n\nIf you didn't ask for this, ignore this email.`,
+    text: `Hi ${first},\n\nReset your ${BRAND} password using this link (valid once, for ${minutes} minutes):\n${url}\n\nIf you didn't request a password reset, ignore this email — your password won't change.`,
   };
 }
 

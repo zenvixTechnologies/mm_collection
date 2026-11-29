@@ -199,6 +199,8 @@ export async function updateCustomerProfile(userId: string, patch: z.output<type
     if (await User.exists({ email: patch.email, _id: { $ne: user._id } })) throw conflict("Another account already uses this email.");
     user.email = patch.email;
     user.emailVerifiedAt = null;
+    // A reset link already sent to the old address must stop working.
+    user.set("passwordReset", null);
   }
   if (patch.mobile && patch.mobile !== user.mobile) {
     if (await User.exists({ mobile: patch.mobile, _id: { $ne: user._id } })) throw conflict("Another account already uses this mobile number.");
@@ -234,30 +236,50 @@ function hashResetToken(token: string) {
 }
 
 /**
- * Emails a single-use reset link if the account exists. Always behaves the same from the
- * outside (same response, similar timing), so it can't be used to discover accounts.
+ * Base URL for reset links. Never taken from the request: its sender can influence the host,
+ * which would put a working token in a link to their site. Null → don't send.
  */
-export async function requestPasswordReset(email: string, origin?: string) {
+function resetLinkBase() {
+  const configured = process.env.NEXT_PUBLIC_APP_URL;
+  if (configured) return configured.replace(/\/$/, "");
+  return process.env.NODE_ENV === "production" ? null : "http://localhost:3000";
+}
+
+/**
+ * Emails a single-use reset link if the account exists. The route runs this after it has
+ * answered, so neither the response nor its timing shows whether there is an account.
+ * The token goes only into the email — never into logs or API responses.
+ */
+export async function requestPasswordReset(email: string) {
   getEnv("auth");
-  await connectToDatabase();
-  const user = await User.findOne({ email }).select("+passwordReset").lean<UserLean & { passwordReset?: { requestedAt?: Date } | null }>();
-  if (!user || user.status === "blocked") {
-    await new Promise((r) => setTimeout(r, 150 + Math.random() * 150));
+  const base = resetLinkBase();
+  if (!base) {
+    logger.error("auth.reset_link_unconfigured", { hint: "Set NEXT_PUBLIC_APP_URL to send password reset emails." });
     return;
   }
-  const last = user.passwordReset?.requestedAt?.getTime() ?? 0;
-  if (Date.now() - last < RESET_COOLDOWN_MS) return;
+  await connectToDatabase();
+  const user = await User.findOne({ email }).lean<UserLean>();
+  if (!user || user.status === "blocked") return;
 
   const token = randomBytes(32).toString("base64url");
-  await User.updateOne(
-    { _id: user._id },
-    { $set: { passwordReset: { tokenHash: hashResetToken(token), expiresAt: new Date(Date.now() + RESET_TTL_MINUTES * 60_000), requestedAt: new Date() } } },
+  const tokenHash = hashResetToken(token);
+  const now = Date.now();
+  // One atomic update claims the cooldown, so simultaneous requests send a single email.
+  const claim = await User.updateOne(
+    {
+      _id: user._id,
+      email: user.email,
+      $or: [{ "passwordReset.requestedAt": null }, { "passwordReset.requestedAt": { $lte: new Date(now - RESET_COOLDOWN_MS) } }],
+    },
+    { $set: { passwordReset: { tokenHash, expiresAt: new Date(now + RESET_TTL_MINUTES * 60_000), requestedAt: new Date(now) } } },
   );
-  const url = `${appUrl(origin)}/reset-password?token=${token}`;
-  const result = await sendEmail({ to: user.email, ...passwordResetEmail(user.fullName, url, RESET_TTL_MINUTES) });
-  if (!result.sent && process.env.NODE_ENV === "development") {
-    // Local development without Resend: show the link in the server console only.
-    console.info(`\n[dev] Password reset link for ${user.email}:\n${url}\n`);
+  if (!claim.modifiedCount) return;
+
+  const result = await sendEmail({ to: user.email, ...passwordResetEmail(user.fullName, `${base}/reset-password?token=${token}`, RESET_TTL_MINUTES) });
+  if (!result.sent) {
+    // Lift the cooldown so the customer can retry now. The token stays valid in case a
+    // timed-out send was delivered after all.
+    await User.updateOne({ _id: user._id, "passwordReset.tokenHash": tokenHash }, { $set: { "passwordReset.requestedAt": null } });
   }
 }
 
@@ -271,7 +293,7 @@ export async function resetPassword(token: string, password: string) {
     { $set: { passwordHash, passwordChangedAt: new Date(), failedLoginCount: 0, lockedUntil: null }, $unset: { passwordReset: 1 } },
     { new: true },
   ).lean<UserLean>();
-  if (!user) throw badRequest("This reset link is invalid or has expired. Please request a new one.");
+  if (!user) throw badRequest("This reset link is invalid, has expired or has already been used. Please request a new one.");
   await revokeAllSessions("user", user._id.toString(), "password_changed");
   await sendEmail({ to: user.email, ...passwordChangedEmail(user.fullName) });
 }

@@ -4,12 +4,9 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Eye, EyeOff, Loader2 } from "lucide-react";
 import { useState } from "react";
-import { customerApi } from "@/lib/customer-api";
-import { errorMessage } from "@/lib/api-client";
 import { EMAIL_RE, isValidMobile, normalizeMobile } from "@/lib/validation";
 import { useAuthStore } from "@/store/auth-store";
 import { toast } from "@/store/ui-store";
-import { Dialog } from "@/components/ui/Dialog";
 import { Field } from "@/components/ui/Field";
 
 function safeNext(next: string | null) {
@@ -67,7 +64,6 @@ export function LoginForm() {
   const [remember, setRemember] = useState(true);
   const [errors, setErrors] = useState<{ identifier?: string; password?: string; form?: string }>({});
   const [loading, setLoading] = useState(false);
-  const [forgotOpen, setForgotOpen] = useState(false);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -92,94 +88,40 @@ export function LoginForm() {
   };
 
   return (
-    <>
-      <form onSubmit={submit} noValidate className="space-y-5">
-        {errors.form && (
-          <p className="rounded-xl bg-danger-soft px-4 py-3 text-sm text-danger" role="alert">
-            {errors.form}
-          </p>
-        )}
-        <Field
-          label="Email or mobile number"
-          name="identifier"
-          autoComplete="username"
-          value={identifier}
-          onChange={(e) => setIdentifier(e.target.value)}
-          error={errors.identifier}
-        />
-        <PasswordField label="Password" name="password" autoComplete="current-password" value={password} onChange={setPassword} error={errors.password} />
-        <div className="flex items-center justify-between text-sm">
-          <label className="flex items-center gap-2">
-            <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} className="h-[18px] w-[18px] accent-accent" />
-            Remember me
-          </label>
-          <button type="button" onClick={() => setForgotOpen(true)} className="font-medium text-accent hover:underline">
-            Forgot password?
-          </button>
-        </div>
-        <button type="submit" disabled={loading} className="btn-primary min-h-12 w-full">
-          {loading && <Loader2 size={17} className="animate-spin" />} Log in
-        </button>
-        <p className="text-center text-sm text-muted">
-          New to M&amp;M COLLECTIONS?{" "}
-          <Link href={`/register${params.get("next") ? `?next=${encodeURIComponent(params.get("next")!)}` : ""}`} className="font-semibold text-ink underline underline-offset-2">
-            Create an account
-          </Link>
+    <form onSubmit={submit} noValidate className="space-y-5">
+      {errors.form && (
+        <p className="rounded-xl bg-danger-soft px-4 py-3 text-sm text-danger" role="alert">
+          {errors.form}
         </p>
-      </form>
-      <ForgotPassword open={forgotOpen} onClose={() => setForgotOpen(false)} />
-    </>
-  );
-}
-
-function ForgotPassword({ open, onClose }: { open: boolean; onClose: () => void }) {
-  const [email, setEmail] = useState("");
-  const [error, setError] = useState("");
-  const [sent, setSent] = useState(false);
-  const [sending, setSending] = useState(false);
-  return (
-    <Dialog
-      open={open}
-      onClose={() => {
-        onClose();
-        setSent(false);
-        setEmail("");
-      }}
-      title="Reset your password"
-    >
-      <div className="p-5">
-        {sent ? (
-          <p className="text-sm text-muted" role="status">
-            If an account exists for <strong className="text-ink">{email}</strong>, we&apos;ve emailed a link to reset your password. It
-            works once and expires in 30 minutes. Check your spam folder if it doesn&apos;t arrive.
-          </p>
-        ) : (
-          <form
-            noValidate
-            onSubmit={async (e) => {
-              e.preventDefault();
-              if (!EMAIL_RE.test(email.trim())) return setError("Enter a valid email address.");
-              setSending(true);
-              try {
-                await customerApi("/auth/forgot-password", { method: "POST", body: { email: email.trim() } });
-                setSent(true);
-              } catch (err) {
-                setError(errorMessage(err));
-              } finally {
-                setSending(false);
-              }
-            }}
-            className="space-y-4"
-          >
-            <p className="text-sm text-muted">Enter the email you registered with and we&apos;ll send you a reset link.</p>
-            <Field label="Email address" name="reset-email" type="email" value={email} onChange={(e) => (setEmail(e.target.value), setError(""))} error={error} />
-            <button type="submit" className="btn-primary w-full" disabled={sending}>
-              {sending && <Loader2 size={17} className="animate-spin" />} Send reset link
-            </button>
-          </form>
-        )}
+      )}
+      <Field
+        label="Email or mobile number"
+        name="identifier"
+        autoComplete="username"
+        value={identifier}
+        onChange={(e) => setIdentifier(e.target.value)}
+        error={errors.identifier}
+      />
+      <PasswordField label="Password" name="password" autoComplete="current-password" value={password} onChange={setPassword} error={errors.password} />
+      <div className="flex items-center justify-between text-sm">
+        <label className="flex items-center gap-2">
+          <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} className="h-[18px] w-[18px] accent-accent" />
+          Remember me
+        </label>
+        <Link href="/forgot-password" className="font-medium text-accent hover:underline">
+          Forgot Password?
+        </Link>
       </div>
-    </Dialog>
+      <button type="submit" disabled={loading} className="btn-primary min-h-12 w-full">
+        {loading && <Loader2 size={17} className="animate-spin" />} Log in
+      </button>
+      <p className="text-center text-sm text-muted">
+        New to M&amp;M COLLECTIONS?{" "}
+        <Link href={`/register${params.get("next") ? `?next=${encodeURIComponent(params.get("next")!)}` : ""}`} className="font-semibold text-ink underline underline-offset-2">
+          Create an account
+        </Link>
+      </p>
+    </form>
   );
 }
 
