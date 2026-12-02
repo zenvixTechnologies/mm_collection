@@ -118,6 +118,39 @@ afterAll(async () => {
   resetEnvCache();
 });
 
+describe("account emails", () => {
+  it("sends one welcome email after the response, linking to the configured store URL — never the request's host", async () => {
+    const sent = captureEmails();
+    const res = await register(req("/api/v1/auth/register", { body: customer, origin: "https://evil.example" }), ctx());
+    expect(res.status).toBe(403); // a foreign Origin is refused outright
+    const ok = await signUp();
+    expect(ok.res.status).toBe(201);
+    await settle();
+    expect(sent.map((m) => [m.to, m.subject])).toEqual([[["asha@example.in"], "Welcome to M&M COLLECTIONS"]]);
+    expect(sent[0].text).toContain("Welcome to M&M COLLECTIONS, Asha!");
+    expect(sent[0].text).toContain("https://shop.example.in/shop");
+  });
+
+  it("registration succeeds even when Resend is down", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message: "down" }, { status: 500 }));
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const { res } = await signUp();
+    expect(res.status).toBe(201);
+    await settle();
+    expect(await User.countDocuments()).toBe(1);
+  });
+
+  it("tells the customer when their password changes", async () => {
+    const { jar } = await signUp();
+    await settle();
+    const sent = captureEmails();
+    expect((await changePassword(req("/api/v1/auth/change-password", { jar, body: { currentPassword: PW, newPassword: "Kochi2027x" } }), ctx())).status).toBe(200);
+    await settle();
+    expect(sent.map((m) => m.subject)).toEqual(["Your M&M COLLECTIONS password was changed"]);
+  });
+});
+
 describe("registration", () => {
   it("creates the account, hashes the password, signs in with HttpOnly cookies", async () => {
     const { res, body } = await signUp();
@@ -398,9 +431,15 @@ describe("forgot / reset password", { timeout: 30_000 }, () => {
     const logs = (["log", "info", "warn", "error"] as const).map((m) => vi.spyOn(console, m).mockImplementation(() => {}));
     expect((await requestReset(customer.email)).status).toBe(200);
     expect((await requestReset(customer.email)).status).toBe(200);
-    expect(bodies).toHaveLength(2);
+    // A 5xx is retried once, with the same Idempotency-Key, so Resend can never send it twice.
+    expect(bodies).toHaveLength(4);
+    const keys = (vi.mocked(globalThis.fetch).mock.calls as [unknown, RequestInit][]).map(([, init]) => (init.headers as Record<string, string>)["Idempotency-Key"]);
+    expect(keys[0]).toMatch(/^password-reset-/);
+    expect(keys[1]).toBe(keys[0]);
+    expect(keys[2]).not.toBe(keys[0]);
     const output = JSON.stringify(logs.flatMap((l) => l.mock.calls));
     expect(output).toContain("email.send_failed");
+    expect(output).not.toContain("re_test_key");
     for (const body of bodies) expect(output).not.toContain(tokenIn((JSON.parse(body) as { text: string }).text));
   });
 

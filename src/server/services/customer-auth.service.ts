@@ -12,6 +12,7 @@ import { AppError, badRequest, conflict, forbidden, notFound, unauthorized } fro
 import { sendEmail } from "@/server/integrations/email/resend";
 import { passwordChangedEmail, passwordResetEmail, welcomeEmail } from "@/server/integrations/email/templates";
 import { User } from "@/server/models/user.model";
+import { deferEmail, publicAppUrl, storeEmailSettings } from "@/server/services/notification.service";
 import { logger } from "@/server/utils/logger";
 import { normalizeMobile } from "@/lib/validation";
 import type { profilePatchBody, registerBody } from "@/server/validation/customer-auth";
@@ -89,10 +90,6 @@ async function issue(userId: Types.ObjectId | string, remember: boolean, meta: S
   return { accessToken, refreshToken, accessMaxAge: ACCESS_TOKEN_TTL_SECONDS, refreshMaxAge: remember ? REMEMBER_TTL_SECONDS : undefined };
 }
 
-function appUrl(origin?: string) {
-  return (process.env.NEXT_PUBLIC_APP_URL || origin || "http://localhost:3000").replace(/\/$/, "");
-}
-
 /* ---------- Registration & login ---------- */
 
 export async function registerCustomer(body: z.output<typeof registerBody>, meta: SessionMeta & { origin?: string }): Promise<IssuedCustomerSession> {
@@ -119,8 +116,12 @@ export async function registerCustomer(body: z.output<typeof registerBody>, meta
   }
 
   const tokens = await issue(user._id, true, meta);
-  // A failed welcome email never fails registration (sendEmail never throws).
-  await sendEmail({ to: user.email, ...welcomeEmail(user.fullName, `${appUrl(meta.origin)}/shop`), idempotencyKey: `welcome-${user._id}` });
+  // Sent after the response: a slow or failed welcome email never delays or fails registration.
+  // The link uses the configured store URL, never the request's host.
+  const base = publicAppUrl();
+  const to = user.email;
+  const welcome = welcomeEmail(user.fullName, base ? `${base}/shop` : null);
+  await deferEmail("welcome", () => sendEmail({ to, ...welcome, idempotencyKey: `welcome-${user._id}`, kind: "welcome" }));
   return { user: toStoreUser(user.toObject() as UserLean), ...tokens };
 }
 
@@ -224,7 +225,7 @@ export async function changeCustomerPassword(userId: string, sessionId: string, 
   if (current === next) throw badRequest("Choose a password different from your current one.");
   await User.updateOne({ _id: userId }, { $set: { passwordHash: await hashPassword(next), passwordChangedAt: new Date() }, $unset: { passwordReset: 1 } });
   const others = await revokeAllSessions("user", userId, "password_changed", sessionId);
-  await sendEmail({ to: user.email, ...passwordChangedEmail(user.fullName) });
+  await sendPasswordChanged(user);
   return others;
 }
 
@@ -275,7 +276,13 @@ export async function requestPasswordReset(email: string) {
   );
   if (!claim.modifiedCount) return;
 
-  const result = await sendEmail({ to: user.email, ...passwordResetEmail(user.fullName, `${base}/reset-password?token=${token}`, RESET_TTL_MINUTES) });
+  const result = await sendEmail({
+    to: user.email,
+    ...passwordResetEmail(user.fullName, `${base}/reset-password?token=${token}`, RESET_TTL_MINUTES),
+    // Lets a timed-out send be retried safely; derived from the token's hash, never the token.
+    idempotencyKey: `password-reset-${tokenHash.slice(0, 32)}`,
+    kind: "password_reset",
+  });
   if (!result.sent) {
     // Lift the cooldown so the customer can retry now. The token stays valid in case a
     // timed-out send was delivered after all.
@@ -295,5 +302,13 @@ export async function resetPassword(token: string, password: string) {
   ).lean<UserLean>();
   if (!user) throw badRequest("This reset link is invalid, has expired or has already been used. Please request a new one.");
   await revokeAllSessions("user", user._id.toString(), "password_changed");
-  await sendEmail({ to: user.email, ...passwordChangedEmail(user.fullName) });
+  await sendPasswordChanged(user);
+}
+
+/** Security notice after any password change, with the store's support contact. Never throws. */
+async function sendPasswordChanged(user: Pick<UserLean, "_id" | "email" | "fullName">) {
+  await deferEmail("password_changed", async () => {
+    const { contact } = await storeEmailSettings();
+    await sendEmail({ to: user.email, ...passwordChangedEmail(user.fullName, contact), idempotencyKey: `password-changed-${user._id}-${Date.now()}`, kind: "password_changed" });
+  });
 }

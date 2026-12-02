@@ -74,9 +74,14 @@ const schemas = {
     UPSTASH_REDIS_REST_TOKEN: str,
   }),
   email: z.object({
-    RESEND_API_KEY: str,
-    /** e.g. "M&M COLLECTIONS <orders@your-verified-domain.in>" */
-    EMAIL_FROM: str,
+    RESEND_API_KEY: str.regex(/^re_[A-Za-z0-9_]+$/, "must be a Resend API key (starts with re_)"),
+    /** e.g. "M&M COLLECTIONS <orders@your-verified-domain.in>" — the domain must be verified in Resend. */
+    EMAIL_FROM: str.regex(
+      /^(?:[^<>@]+<[^\s<>@]+@[^\s<>@]+\.[^\s<>@]+>|[^\s<>@]+@[^\s<>@]+\.[^\s<>@]+)$/,
+      'must be an address on your verified domain, e.g. "M&M COLLECTIONS <orders@example.in>"',
+    ),
+    /** Optional: where customer replies go (e.g. the support inbox), when EMAIL_FROM isn't monitored. */
+    EMAIL_REPLY_TO: z.email("must be a single email address").optional(),
   }),
   cron: z.object({
     /** Vercel Cron sends `Authorization: Bearer $CRON_SECRET`. */

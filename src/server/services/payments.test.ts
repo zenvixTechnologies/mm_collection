@@ -1,7 +1,7 @@
 import { createHmac, randomBytes } from "node:crypto";
 import { MongoMemoryReplSet } from "mongodb-memory-server";
 import { NextRequest, type NextResponse } from "next/server";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { POST as register } from "@/app/api/v1/auth/register/route";
 import { POST as addLine } from "@/app/api/v1/cart/items/route";
 import { POST as placeRoute } from "@/app/api/v1/checkout/orders/route";
@@ -19,6 +19,16 @@ import * as models from "@/server/models";
 import { Category, Coupon, CouponRedemption, InventoryMovement, Order, Payment, Product, Session, User, WebhookEvent, Cart } from "@/server/models";
 import { resetRateLimits } from "@/server/security/rate-limit";
 import { PROCESSING_GRACE_MS } from "./payment.service";
+
+/** Like production, emails run after the response (`after()`): collect that work and await it after each test. */
+const deferred = vi.hoisted(() => [] as Promise<unknown>[]);
+vi.mock("next/server", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("next/server")>()),
+  after: (task: () => unknown) => void deferred.push(Promise.resolve(task())),
+}));
+afterEach(async () => {
+  await Promise.all(deferred.splice(0));
+});
 
 /* ---------- Fake Razorpay (stubbed fetch — no network, no real payments) ---------- */
 

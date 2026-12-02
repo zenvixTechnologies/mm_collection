@@ -6,7 +6,6 @@ import { CANCEL_REASONS, DAMAGED_OR_INCORRECT, RETURN_NEXT, RETURN_REASONS, RETU
 import { DAMAGE_CLAIM_HOURS, RETURN_WINDOW_DAYS, isNightwear, isUndergarment } from "@/lib/policies";
 import type { AfterSalesView, CustomerReturnRequest, RefundSummary, ReturnLine } from "@/types";
 import type { AdminCancellation, AdminReturnRequest } from "@/types/admin";
-import { getEnv, isConfigured } from "@/server/config/env";
 import { connectToDatabase } from "@/server/db/connect";
 import { withTransaction } from "@/server/db/transaction";
 import { AppError, conflict, notFound } from "@/server/http/errors";
@@ -24,6 +23,7 @@ import { logger, serializeError } from "@/server/utils/logger";
 import { applyStatusMove } from "./admin-order.service";
 import { FULFILMENT_NEXT, type AdminOrderDoc, type DbOrderStatus } from "./admin-sales.shared";
 import { audit, type AuditActor } from "./audit.service";
+import { deferEmail, publicAppUrl, storeEmailSettings } from "./notification.service";
 import { STATUS_LABEL } from "./order.service";
 
 /**
@@ -73,15 +73,23 @@ async function refundsFor(orders: { _id: Types.ObjectId; razorpayPaymentId?: str
 /* ---------- Email (real, and only when configured) ---------- */
 
 /** Tells the customer, at their account email. Never fails the action; without email set up it only logs. */
-async function notify(userId: string, orderNumber: string, title: string, lines: string[], key: string) {
-  try {
-    const user = await User.findById(userId, { email: 1, fullName: 1 }).lean();
-    if (!user?.email) return;
-    const base = (isConfigured("app") ? getEnv("app").NEXT_PUBLIC_APP_URL : undefined)?.replace(/\/$/, "");
-    await sendEmail({ to: user.email, ...orderUpdateEmail(user.fullName, orderNumber, title, lines, base ? `${base}/account/orders/${orderNumber}` : null), idempotencyKey: key });
-  } catch (err) {
-    logger.warn("after_sales.notify_failed", { orderNumber, error: serializeError(err) });
-  }
+async function notify(userId: string, orderNumber: string, title: string, lines: string[], key: string, kind: string) {
+  await deferEmail(kind, async () => {
+    try {
+      const user = await User.findById(userId, { email: 1, fullName: 1 }).lean();
+      if (!user?.email) return;
+      const base = publicAppUrl();
+      const { contact } = await storeEmailSettings();
+      await sendEmail({
+        to: user.email,
+        ...orderUpdateEmail(user.fullName, orderNumber, title, lines, base ? `${base}/account/orders/${encodeURIComponent(orderNumber)}` : null, contact),
+        idempotencyKey: key,
+        kind,
+      });
+    } catch (err) {
+      logger.warn("after_sales.notify_failed", { orderNumber, error: serializeError(err) });
+    }
+  });
 }
 
 /* ---------- Return eligibility ---------- */
@@ -242,7 +250,7 @@ export async function cancelByCustomer(userId: string, orderNumber: string, inpu
     throw conflict("This order changed just now. Please try again.");
   }
 
-  await notify(userId, orderNumber, "Your order was cancelled", [`Reason: ${label}`, "If you paid for this order, the refund is handled separately by our team. Your order page shows its progress."], `cancel-${String(order._id)}`);
+  await notify(userId, orderNumber, "Your order was cancelled", [`Reason: ${label}`, "If you paid for this order, the refund is handled separately by our team. Your order page shows its progress."], `cancel-${String(order._id)}`, "order_cancelled_by_customer");
   return getAfterSales(userId, orderNumber);
 }
 
@@ -305,7 +313,7 @@ export async function createReturnRequest(userId: string, orderNumber: string, i
     if ((err as { code?: number }).code === 11000) throw conflict("A return has already been requested for this item.");
     throw err;
   }
-  await notify(userId, orderNumber, "We received your return request", ["Our team will review it. Your order page shows its status."], `return-${String(created)}`);
+  await notify(userId, orderNumber, "We received your return request", ["Our team will review it. Your order page shows its status."], `return-${String(created)}`, "return_requested");
   return getAfterSales(userId, orderNumber);
 }
 
@@ -404,7 +412,7 @@ export async function adminUpdateReturn(id: string, input: z.output<typeof retur
   );
   if (res.modifiedCount !== 1) throw conflict("This request was updated by someone else. Reload and try again.");
   await audit(actor, "return.status", { type: "return", id, label: doc.orderNumber }, { status: { from: doc.status, to: input.status } });
-  await notify(String(doc.user), doc.orderNumber, RETURN_STATUSES[input.status], [`Item: ${doc.name} × ${doc.quantity}`, "Your order page shows the current status."], `return-${id}-${input.status}`);
+  await notify(String(doc.user), doc.orderNumber, RETURN_STATUSES[input.status], [`Item: ${doc.name} × ${doc.quantity}`, "Your order page shows the current status."], `return-${id}-${input.status}`, `return_${input.status}`);
   return adminReturn(id);
 }
 

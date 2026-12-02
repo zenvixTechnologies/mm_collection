@@ -9,6 +9,7 @@ import { Payment } from "@/server/models/payment.model";
 import { WebhookEvent } from "@/server/models/webhook-event.model";
 import { logger, serializeError } from "@/server/utils/logger";
 import { audit, type AuditActor } from "./audit.service";
+import { deferEmail, notifyRefund } from "./notification.service";
 
 /**
  * Razorpay refunds. Money only moves through Razorpay's refund API, and our records change only
@@ -64,11 +65,25 @@ function totals(amountPaise: number, refunds: RefundRow[]) {
 
 /** Writes a Razorpay-confirmed refund (new or updated) and recomputes payment + order totals, atomically. */
 async function recordRefund(paymentId: Types.ObjectId, r: RazorpayRefund, meta: { reason?: string; adminId?: string | null; idempotencyKey?: string | null; source: "admin" | "webhook" | "sync" }) {
+  const result = await writeRefund(paymentId, r, meta);
+  // After the commit, and only on the change that first recorded the refund or first marked it
+  // processed, so the customer is told once per stage whichever path (admin, webhook, sync) got there.
+  if (result.notify) {
+    const { orderId, stage } = result.notify;
+    await deferEmail(`refund_${stage}`, () => notifyRefund(orderId, { id: r.id, amountPaise: r.amount }, stage));
+  }
+  return result;
+}
+
+type RefundStage = "initiated" | "completed";
+
+async function writeRefund(paymentId: Types.ObjectId, r: RazorpayRefund, meta: { reason?: string; adminId?: string | null; idempotencyKey?: string | null; source: "admin" | "webhook" | "sync" }) {
   return withTransaction(async (session: ClientSession) => {
     const p = await Payment.findById(paymentId).session(session).lean<PaymentRow>();
     if (!p) throw notFound("Payment not found.");
     const refunds = [...(p.refunds ?? [])];
     const i = refunds.findIndex((x) => x.razorpayRefundId === r.id);
+    let stage: RefundStage | null = null;
     const row = {
       razorpayRefundId: r.id,
       amountPaise: r.amount,
@@ -81,7 +96,8 @@ async function recordRefund(paymentId: Types.ObjectId, r: RazorpayRefund, meta: 
       // "pending", and only a live read from Razorpay (a sync) may turn a processed one into "failed".
       const stale =
         (r.status === "pending" && refunds[i].status !== "pending") || (r.status === "failed" && refunds[i].status === "processed" && meta.source !== "sync");
-      if (stale || (refunds[i].status === r.status && refunds[i].amountPaise === r.amount)) return { changed: false, ...totals(p.amountPaise, refunds) };
+      if (stale || (refunds[i].status === r.status && refunds[i].amountPaise === r.amount)) return { changed: false, notify: null, ...totals(p.amountPaise, refunds) };
+      stage = r.status === "processed" && refunds[i].status !== "processed" ? "completed" : null;
       refunds[i] = { ...refunds[i], ...row };
       await Payment.updateOne(
         { _id: p._id, "refunds.razorpayRefundId": r.id },
@@ -89,6 +105,7 @@ async function recordRefund(paymentId: Types.ObjectId, r: RazorpayRefund, meta: 
         { session },
       );
     } else {
+      stage = r.status === "processed" ? "completed" : r.status === "pending" ? "initiated" : null;
       refunds.push(row);
       await Payment.updateOne(
         { _id: p._id, "refunds.razorpayRefundId": { $ne: r.id } },
@@ -109,7 +126,7 @@ async function recordRefund(paymentId: Types.ObjectId, r: RazorpayRefund, meta: 
       { $set: { refundedPaise: t.refundedPaise, paymentStatus: t.status } },
       { session },
     );
-    return { changed: true, ...t };
+    return { changed: true, notify: stage ? { orderId: p.order, stage } : null, ...t };
   });
 }
 

@@ -719,3 +719,184 @@ describe("admin return management", () => {
     expect(ADMIN_NAV.flatMap((g) => g.items.map((i) => i.href))).toContain("/mm-hub/returns");
   });
 });
+
+/* ---------- Email notifications, end to end ---------- */
+
+describe("email notifications", () => {
+  const STORE_EMAIL = "support@mm-shop.test";
+  const setStore = (over: Rec = {}) =>
+    models.StoreSettings.updateOne(
+      { key: "store" },
+      { $set: { "store.email": STORE_EMAIL, "store.phone": "+91 98470 00000", "notifications.newOrder": true, "notifications.paymentFailed": true, "notifications.alertEmails": [], ...over } },
+      { upsert: true },
+    );
+  const webhook = (body: unknown) => {
+    const raw = JSON.stringify(body);
+    return call(webhookRoute(req("/api/v1/payments/razorpay/webhook", { method: "POST", raw, headers: { "x-razorpay-signature": createHmac("sha256", WEBHOOK_SECRET).update(raw).digest("hex"), "x-razorpay-event-id": rid("evt") } }), ctx()));
+  };
+  const resendCalls = () => fetchSpy.mock.calls.filter(([u]) => String(u) === "https://api.resend.com/emails") as unknown as [string, RequestInit][];
+  const keyOf = (init: RequestInit) => (init.headers as Record<string, string>)["Idempotency-Key"];
+  const toCustomer = (email: string) => gateway.emails.filter((m) => m.to.includes(email));
+  const toStaff = () => gateway.emails.filter((m) => m.to.includes(STORE_EMAIL));
+
+  /** Places a real order through checkout for 2 × Rose Kurti and starts its Razorpay payment. */
+  async function placeAndStart() {
+    const c = await customer("Asha Menon");
+    const jar = { ...c.jar };
+    Object.assign(jar, cookiesOf(await addLine(req("/api/v1/cart/items", { method: "POST", body: { productId: product.kurti.id, size: "M", color: "Rose", quantity: 2 }, jar }), ctx())));
+    const placed = await call(
+      placeRoute(
+        req("/api/v1/checkout/orders", {
+          method: "POST",
+          jar,
+          body: {
+            source: { type: "cart" },
+            customer: { fullName: "Asha Menon", email: c.email, mobile: "9876543210" },
+            address: { house: "1 Test House", street: "MG Road", city: "Kochi", district: "Ernakulam", state: "Kerala", pincode: "682001" },
+            paymentMethod: "upi",
+            idempotencyKey: `mail-${Date.now()}-${rid("k")}`,
+            expectedTotalPaise: 2 * PRICE,
+          },
+        }),
+        ctx(),
+      ),
+    );
+    expect(placed.status, placed.body.message).toBe(201);
+    const order = { orderNumber: placed.body.data.order.id as string };
+    const started = await call(createPaymentRoute(req("/api/v1/payments/razorpay/create", { method: "POST", body: { orderId: order.orderNumber }, jar }), ctx()));
+    expect(started.status, started.body.message).toBe(200);
+    const payment = { id: rid("pay"), order_id: started.body.data.razorpayOrderId as string, amount: 2 * PRICE, currency: "INR", status: "captured", method: "upi", international: false, captured: true, fee: 0, tax: 0 };
+    gateway.payments.set(payment.id, { ...payment, amount_refunded: 0 });
+    gateway.emails = [];
+    fetchSpy.mockClear();
+    return { c, jar, order, payment };
+  }
+
+  it("confirmation, staff alert, staff cancellation and refund emails: each sent once, with the right content", async () => {
+    await setStore();
+    const { c, order, payment } = await placeAndStart();
+
+    // Razorpay delivers payment.captured, then again, then order.paid: one confirmation, one alert.
+    for (const event of ["payment.captured", "payment.captured", "order.paid"]) {
+      expect((await webhook({ event, payload: { payment: { entity: payment } } })).status).toBe(200);
+    }
+    const stored = (await Order.findOne(order).lean())!;
+    expect(stored.status).toBe("placed");
+    const [confirmation, ...extraConfirmations] = toCustomer(c.email);
+    expect(extraConfirmations).toEqual([]);
+    expect(confirmation).toMatchObject({ to: [c.email], subject: `Order confirmed — ${order.orderNumber}`, from: "M&M <orders@example.test>" });
+    expect(confirmation.text).toContain("Hi Asha,");
+    expect(confirmation.text).toContain("- Rose Kurti (Size M · Rose) × 2: ₹2,000");
+    expect(confirmation.text).toContain("Total paid: ₹2,000");
+    expect(confirmation.text).toContain("Shipping: Shipping Charges Applicable");
+    expect(confirmation.text).toContain("Kochi, Ernakulam\nKerala 682001");
+    expect(confirmation.text).toContain(`http://localhost:3000/account/orders/${order.orderNumber}`);
+    expect(confirmation.text).toContain(`Questions? Contact us at ${STORE_EMAIL} · +91 98470 00000`);
+    expect(confirmation.html).toContain('name="viewport"');
+    expect(confirmation.html).not.toMatch(/undefined|null|NaN|\[object/);
+    const [alert, ...extraAlerts] = toStaff();
+    expect(extraAlerts).toEqual([]);
+    expect(alert.subject).toBe(`New paid order — ${order.orderNumber} (₹2,000)`);
+    expect(alert.text).toContain(`${c.email}, 9876543210`);
+    expect(alert.text).toContain(`/mm-hub/orders/${order.orderNumber}`);
+    // Each logical email has its own stable idempotency key.
+    expect(resendCalls().map(([, init]) => keyOf(init)).sort()).toEqual([`admin-new-order-${stored._id}`, `order-confirmation-${stored._id}`]);
+
+    // Staff cancel the paid order: the customer is told once; the internal note is never sent.
+    gateway.emails = [];
+    const cancelled = await call(
+      orderStatusRoute(req(`/api/v1/admin/orders/${order.orderNumber}/status`, { method: "PATCH", body: { status: "Cancelled", note: "INTERNAL: suspected fraud" }, jar: admins.owner }), ctx({ id: order.orderNumber })),
+    );
+    expect(cancelled.status, cancelled.body.message).toBe(200);
+    expect(gateway.emails.map((m) => m.subject)).toEqual([`Your order was cancelled — order ${order.orderNumber}`]);
+    expect(gateway.emails[0].text).toContain("refunded to your original payment method");
+    expect(JSON.stringify(gateway.emails)).not.toContain("INTERNAL");
+
+    // Refund: "initiated" when Razorpay accepts it, "complete" when processed — once each.
+    gateway.emails = [];
+    const record = (await Payment.findOne({ razorpayPaymentId: payment.id }).lean())!;
+    const refund = await call(
+      refundRoute(req(`/api/v1/admin/payments/${record._id}/refunds`, { method: "POST", body: { reason: "Cancelled", idempotencyKey: `refund-${rid("k")}-abcdefgh` }, jar: admins.owner }), ctx({ id: String(record._id) })),
+    );
+    expect(refund.status, refund.body.message).toBeLessThan(300);
+    const pending = [...gateway.refunds.values()][0];
+    await webhook({ event: "refund.created", payload: { refund: { entity: pending } } });
+    for (let i = 0; i < 2; i++) await webhook({ event: "refund.processed", payload: { refund: { entity: { ...pending, status: "processed" } } } });
+    expect(gateway.emails.map((m) => [m.to[0], m.subject])).toEqual([
+      [c.email, `Your refund has been initiated — order ${order.orderNumber}`],
+      [c.email, `Your refund is complete — order ${order.orderNumber}`],
+    ]);
+    expect(gateway.emails[0].text).toContain("Refund amount: ₹2,000");
+    expect(gateway.emails[1].text).toContain(`Refund reference: ${pending.id}`);
+  });
+
+  it("a Resend outage never fails or undoes the payment; it is retried once with the same key and logged without secrets", async () => {
+    await setStore();
+    const { order, payment } = await placeAndStart();
+    gateway.emailDown = true;
+    const logs = (["log", "info", "warn", "error"] as const).map((m) => vi.spyOn(console, m).mockImplementation(() => {}));
+    let output: string;
+    try {
+      expect((await webhook({ event: "payment.captured", payload: { payment: { entity: payment } } })).status).toBe(200);
+    } finally {
+      output = JSON.stringify(logs.flatMap((l) => l.mock.calls));
+      logs.forEach((l) => l.mockRestore());
+    }
+    expect((await Order.findOne(order).lean())!).toMatchObject({ status: "placed", paymentStatus: "captured", razorpayPaymentId: payment.id });
+    expect(await stockOf("kurti")).toBe(8);
+    // Two emails (customer + staff), each tried twice with one key.
+    const keys = resendCalls().map(([, init]) => keyOf(init));
+    expect(keys).toHaveLength(4);
+    expect(new Set(keys).size).toBe(2);
+    expect(output).toContain("email.send_failed");
+    expect(output).toContain("order_confirmation");
+    expect(output).not.toContain("re_test_fake_key");
+    expect(output).not.toMatch(/shopper\d+@example\.com/); // recipients are masked
+  });
+
+  it("respects the New orders switch, and alerts staff once per failed payment", async () => {
+    await setStore({ "notifications.newOrder": false });
+    const { c, payment } = await placeAndStart();
+    const failed = { ...payment, id: rid("pay"), status: "failed", error_description: "Payment declined by bank" };
+    for (let i = 0; i < 2; i++) expect((await webhook({ event: "payment.failed", payload: { payment: { entity: failed } } })).status).toBe(200);
+    expect(toStaff().map((m) => m.subject)).toEqual([expect.stringMatching(/^Payment failed — order MM/)]);
+    expect(toStaff()[0].text).toContain("Reason from Razorpay: Payment declined by bank");
+    await setStore({ "notifications.newOrder": false, "notifications.paymentFailed": false });
+    await webhook({ event: "payment.failed", payload: { payment: { entity: { ...failed, id: rid("pay") } } } });
+    expect(toStaff()).toHaveLength(1);
+
+    gateway.emails = [];
+    expect((await webhook({ event: "payment.captured", payload: { payment: { entity: payment } } })).status).toBe(200);
+    expect(gateway.emails.map((m) => m.to)).toEqual([[c.email]]); // confirmation only, no staff alert
+  });
+
+  it("guests get a Track Order link at the email typed at checkout; an unfulfillable late payment alerts staff only", async () => {
+    await setStore();
+    const { notifyOrderPaid } = await import("./notification.service");
+    const guest = await makeOrder(null);
+    await notifyOrderPaid(guest._id, "paid");
+    const [mail] = toCustomer("typed-at-checkout@example.com");
+    expect(mail.text).toContain(`http://localhost:3000/track-order?id=${guest.orderNumber}`);
+    expect(mail.text).not.toContain("/account/orders/");
+
+    gateway.emails = [];
+    const late = await makeOrder(null);
+    await notifyOrderPaid(late._id, "late_unfulfillable");
+    expect(gateway.emails.map((m) => m.to)).toEqual([[STORE_EMAIL]]);
+    expect(gateway.emails[0].subject).toMatch(/^Paid order needs attention/);
+    expect(gateway.emails[0].text).toContain("ACTION NEEDED");
+  });
+
+  it("customer cancellation and return emails still go out once, with the support contact", async () => {
+    await setStore();
+    const c = await customer();
+    const o = await makeOrder(c.id);
+    expect((await cancel(o, c.jar)).status).toBe(201);
+    expect(gateway.emails).toHaveLength(1);
+    expect(gateway.emails[0].text).toContain(`Contact us at ${STORE_EMAIL}`);
+    const d = await delivered(c.id);
+    gateway.emails = [];
+    expect((await askReturn(d, c.jar, { itemId: itemId(d) })).status).toBe(201);
+    expect(gateway.emails.map((m) => m.subject)).toEqual([`We received your return request — order ${d.orderNumber}`]);
+  });
+});

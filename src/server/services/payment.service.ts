@@ -23,6 +23,7 @@ import { Payment } from "@/server/models/payment.model";
 import { WebhookEvent } from "@/server/models/webhook-event.model";
 import { logger, serializeError } from "@/server/utils/logger";
 import { reclaimReleasedCouponUse, redeemCouponUse } from "./coupon.service";
+import { deferEmail, notifyOrderPaid, notifyPaymentFailed } from "./notification.service";
 import { STALE_EVENT_MS, applyDeferredRefunds, applyRefundWebhook, toStoredRefund, type RazorpayRefund } from "./refund.service";
 import { expireStaleOrders, loadOrderForViewer, paymentStateOf, toOrderView, type ExpiryCheck, type OrderDoc, type OrderViewer } from "./order.service";
 import { canSellAvailable, sellAvailableVariant, sellReservedVariant, type StockActor } from "./stock-reservation.service";
@@ -143,11 +144,14 @@ export async function completePayment(p: RazorpayPayment, source: "verify" | "we
   // "refunded" only gets through so a replay of a recorded payment is recognised below.
   if (p.status !== "captured" && p.status !== "refunded") return "not_captured";
   await connectToDatabase();
+  // Set inside the transaction: the order this payment belongs to.
+  const found: { orderId: Types.ObjectId | null } = { orderId: null };
   const result = await withTransaction(async (session): Promise<CompletionResult> => {
     const attempt = await Payment.findOne({ razorpayOrderId: p.order_id }).session(session).lean<AttemptDoc>();
     if (!attempt) return "unknown_order";
     const order = await Order.findById(attempt.order).session(session).lean<OrderDoc>();
     if (!order) return "unknown_order";
+    found.orderId = order._id;
     // Already on record, as the payment that paid the order or as an extra one: nothing to do.
     if (order.razorpayPaymentId === p.id) return "already_paid";
     if (attempt.razorpayPaymentId === p.id) return "duplicate";
@@ -254,6 +258,13 @@ export async function completePayment(p: RazorpayPayment, source: "verify" | "we
 
   logger[result === "paid" || result === "already_paid" ? "info" : "warn"]("payment.completion", { paymentId: p.id, razorpayOrderId: p.order_id, source, result });
 
+  // Only the one completion that marked the order paid gets here with these outcomes (the update
+  // above is conditional), so the confirmation is sent once — after the commit, never failing it.
+  if (found.orderId && (result === "paid" || result === "late_paid" || result === "late_unfulfillable")) {
+    const id = found.orderId;
+    await deferEmail("order_paid", () => notifyOrderPaid(id, result));
+  }
+
   // The payment is on record: apply any refund that arrived before it was (after the commit above).
   if (result !== "unknown_order" && result !== "not_captured" && result !== "mismatch") {
     const refunds = await applyDeferredRefunds(p.id).catch((err: unknown) => {
@@ -297,6 +308,8 @@ export async function recordPaymentFailure(p: RazorpayPayment, source: "verify" 
     { _id: attempt.order, status: "pending_payment", paymentStatus: { $in: ["pending", "failed"] }, razorpayOrderId: p.order_id },
     { $set: { paymentStatus: "failed" } },
   );
+  // First record of this failed payment only (the update above skips a repeat).
+  await deferEmail("payment_failed", () => notifyPaymentFailed(attempt.order, p.id, p.error_description ?? null));
   return "recorded" as const;
 }
 

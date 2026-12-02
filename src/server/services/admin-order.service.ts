@@ -10,6 +10,7 @@ import { Order } from "@/server/models/order.model";
 import { Payment } from "@/server/models/payment.model";
 import type { bulkOrderStatusBody, orderListQuery, orderStatusBody } from "@/server/validation/admin-sales";
 import { audit, type AuditActor } from "./audit.service";
+import { deferEmail, notifyStaffCancellation } from "./notification.service";
 import { DB_STATUS_FOR, FULFILMENT_NEXT, PAID_STATUSES, dateRange, escapeRegex, pageOf, toAdminOrder, type AdminOrderDoc, type DbOrderStatus } from "./admin-sales.shared";
 import { releaseUnpaidOrder } from "./order.service";
 import { reconcileOrder } from "./payment.service";
@@ -164,6 +165,8 @@ export async function updateOrderStatus(orderNumber: string, input: z.output<typ
   }
 
   await audit(actor, "order.status", { type: "order", id: orderNumber, label: orderNumber }, { status: { from, to: target }, note: input.note || undefined });
+  // A paid order cancelled by staff: tell the customer (an unpaid one was never confirmed to them).
+  if (target === "cancelled" && from !== "pending_payment") await deferEmail("order_cancelled_by_staff", () => notifyStaffCancellation(order._id));
   return getOrder(orderNumber);
 }
 
